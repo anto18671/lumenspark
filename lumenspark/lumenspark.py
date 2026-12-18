@@ -177,8 +177,8 @@ class LumensparkModel(PreTrainedModel):
         self.fc_out = nn.Linear(config.embed_dim, config.vocab_size)
         self.dropout = nn.Dropout(config.dropout)
 
-        # Initialize model weights
-        self.init_weights()
+        # Initialize model weights (post_init also registers tied-weight metadata required by transformers >= 5)
+        self.post_init()
 
     @classmethod
     def from_pretrained(cls, model_id, cache_dir=None, **kwargs):

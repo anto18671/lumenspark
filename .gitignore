@@ -3,6 +3,9 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+lumenspark_weights/
+lumenspark-instruct/
+
 # C extensions
 *.so
 
