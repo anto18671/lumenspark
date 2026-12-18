@@ -1,4 +1,4 @@
-from transformers import Trainer, TrainingArguments, TrainerCallback
+from transformers import Trainer, TrainingArguments, TrainerCallback, GPT2TokenizerFast
 from lumenspark import LumensparkModel
 from datasets import load_dataset
 import torch
@@ -11,46 +11,44 @@ import torch
 BASE_MODEL_ID = "anto18671/lumenspark"
 WEIGHTS_CACHE_DIR = "./lumenspark_weights"
 
-# Instruction dataset (columns: instruction, input, output)
-DATASET_ID = "yahma/alpaca-cleaned"
-EVAL_FRACTION = 0.01
+# Chat dataset (column "messages": list of {"role": system|user|assistant, "content": str})
+DATASET_ID = "HuggingFaceTB/smoltalk"
+DATASET_CONFIG = "all"
+EXCLUDE_SOURCES = []  # e.g. ["longalign", "apigen-80k"] to drop long-context / function-calling subsets
+EVAL_MAX_EXAMPLES = 2000  # random subset of the 55k-row test split, to keep evaluation fast
 DATASET_NUM_PROC = 8
 SEED = 42
 
 # Sequence length (clamped to the model's position embedding size)
 MAX_LENGTH = 768
 
-# Prompt template (GPT-2 tokenizer has no chat special tokens, so plain-text markers are used)
-PROMPT_WITH_INPUT = (
-    "Below is an instruction that describes a task, paired with an input that provides further context. "
-    "Write a response that appropriately completes the request.\n\n"
-    "### Instruction:\n{instruction}\n\n### Input:\n{input}\n\n### Response:\n"
-)
-PROMPT_NO_INPUT = (
-    "Below is an instruction that describes a task. "
-    "Write a response that appropriately completes the request.\n\n"
-    "### Instruction:\n{instruction}\n\n### Response:\n"
-)
+# Chat template (GPT-2 tokenizer has no chat special tokens, so plain-text role markers are used).
+# Each assistant turn ends with EOS so the model learns when to stop.
+ROLE_HEADERS = {
+    "system": "### System:\n",
+    "user": "### User:\n",
+    "assistant": "### Assistant:\n",
+}
 
 # Training hyperparameters
 OUTPUT_DIR = "./lumenspark-instruct"
-BATCH_SIZE = 16
+BATCH_SIZE = 10
 GRADIENT_ACCUMULATION = 4
 LEARNING_RATE = 5e-5
 WEIGHT_DECAY = 1e-2
-EPOCHS = 3
+EPOCHS = 1
 WARMUP_RATIO = 0.03
 LR_SCHEDULER = "cosine"
 MAX_GRAD_NORM = 1.0
 BF16 = True
 LOGGING_STEPS = 25
-EVAL_STEPS = 500
-SAVE_STEPS = 500
-SAVE_TOTAL_LIMIT = 3
+EVAL_STEPS = 1000
+SAVE_STEPS = 1000  # must be a multiple of EVAL_STEPS for best-checkpoint tracking
+SAVE_TOTAL_LIMIT = 3  # the best checkpoint (lowest eval loss) is always kept on top of this
 DATALOADER_WORKERS = 4
 
 # Sample generation during training
-SAMPLE_INTERVAL = 500
+SAMPLE_INTERVAL = 1000
 SAMPLE_MAX_NEW_TOKENS = 128
 SAMPLE_TEMPERATURE = 0.7
 SAMPLE_TOP_K = 50
@@ -68,39 +66,66 @@ PUSH_TO_HUB = False
 HUB_REPO_ID = "anto18671/lumenspark-instruct"
 
 # ----------------------------
-# Prompt Formatting
+# Prompt Formatting (inference)
 # ----------------------------
 
-def build_prompt(instruction, context):
+def build_prompt(messages, eos_token):
     """
-    Fill the Alpaca-style prompt template, with or without an input section.
+    Render a conversation as text, in the same format as training, ending with an open
+    assistant header so the model writes the next reply. Past assistant turns are closed
+    with the EOS token, exactly as in training.
     """
-    if context and context.strip():
-        return PROMPT_WITH_INPUT.format(instruction=instruction.strip(), input=context.strip())
-    return PROMPT_NO_INPUT.format(instruction=instruction.strip())
+    text = ""
+    for m in messages:
+        if m["role"] == "assistant":
+            text += ROLE_HEADERS["assistant"] + m["content"].strip() + eos_token
+        else:
+            text += ROLE_HEADERS[m["role"]] + m["content"].strip() + "\n"
+    return text + ROLE_HEADERS["assistant"]
 
 # ----------------------------
-# Tokenization with Prompt Masking
+# Tokenization with Assistant-Only Loss
 # ----------------------------
 
-def tokenize_example(example, tokenizer, max_length):
+def tokenize_conversations(batch, tokenizer, max_length):
     """
-    Tokenize prompt and response separately so the loss is only computed on the response.
-    Prompt tokens get label -100 (ignored by CrossEntropyLoss). An EOS token closes the response
-    so the model learns when to stop.
+    Tokenize each conversation segment by segment. Only assistant replies (and the EOS that
+    closes them) are trained on; system/user turns and role headers get label -100, which
+    CrossEntropyLoss ignores. Conversations longer than max_length are truncated on the right.
     """
-    prompt = build_prompt(example["instruction"], example.get("input", ""))
-    prompt_ids = tokenizer.encode(prompt)
-    response_ids = tokenizer.encode(example["output"].strip()) + [tokenizer.eos_token_id]
+    all_ids, all_labels = [], []
+    for messages in batch["messages"]:
+        segments, trainable = [], []
+        for m in messages:
+            if m["role"] not in ROLE_HEADERS:
+                continue
+            content = m["content"].strip()
+            if m["role"] == "assistant":
+                segments += [ROLE_HEADERS["assistant"], content]
+                trainable += [False, True]
+            else:
+                segments.append(ROLE_HEADERS[m["role"]] + content + "\n")
+                trainable.append(False)
 
-    input_ids = (prompt_ids + response_ids)[:max_length]
-    labels = ([-100] * len(prompt_ids) + response_ids)[:max_length]
+        encoded = tokenizer(segments, add_special_tokens=False)["input_ids"]
 
-    return {"input_ids": input_ids, "labels": labels}
+        ids, labels = [], []
+        for seg_ids, train in zip(encoded, trainable):
+            if train:
+                seg_ids = seg_ids + [tokenizer.eos_token_id]
+                labels += seg_ids
+            else:
+                labels += [-100] * len(seg_ids)
+            ids += seg_ids
+
+        all_ids.append(ids[:max_length])
+        all_labels.append(labels[:max_length])
+
+    return {"input_ids": all_ids, "labels": all_labels}
 
 def has_response_tokens(example):
     """
-    Drop examples whose prompt alone fills the context (nothing left to learn from).
+    Drop conversations where truncation left no assistant token to learn from.
     """
     return any(label != -100 for label in example["labels"])
 
@@ -148,13 +173,14 @@ class SampleGenerationCallback(TrainerCallback):
 
 def generate_samples(model):
     """
-    Generate a response for each sample instruction and print only the response part.
+    Generate a reply for each sample instruction and print only the reply.
     """
     was_training = model.training
     model.eval()
+    eos = model.tokenizer.eos_token
     print("\n" + "=" * 60)
     for instruction in SAMPLE_INSTRUCTIONS:
-        prompt = build_prompt(instruction, "")
+        prompt = build_prompt([{"role": "user", "content": instruction}], eos)
         prompt_len = len(model.tokenizer.encode(prompt))
         with torch.no_grad():
             text = model.generate(
@@ -166,8 +192,8 @@ def generate_samples(model):
                 top_p=SAMPLE_TOP_P,
                 repetition_penalty=SAMPLE_REPETITION_PENALTY,
             )
-        response = text[len(prompt):].replace(model.tokenizer.eos_token, "").strip()
-        print(f"### Instruction: {instruction}\n### Response: {response}\n" + "-" * 60)
+        response = text[len(prompt):].replace(eos, "").strip()
+        print(f"### User: {instruction}\n### Assistant: {response}\n" + "-" * 60)
     print("=" * 60 + "\n")
     if was_training:
         model.train()
@@ -193,29 +219,41 @@ def main():
 
     print(f"Downloading pretrained weights from {BASE_MODEL_ID}...")
     model = LumensparkModel.from_pretrained(BASE_MODEL_ID, cache_dir=WEIGHTS_CACHE_DIR)
-    tokenizer = model.tokenizer
-    tokenizer.pad_token = tokenizer.eos_token
+    model.tokenizer.pad_token = model.tokenizer.eos_token
     count_parameters(model)
 
     max_length = min(MAX_LENGTH, model.config.seq_length)
 
+    # Fast tokenizer for preprocessing: same GPT-2 vocabulary and ids as the model's tokenizer,
+    # much faster on ~1M conversations.
+    fast_tokenizer = GPT2TokenizerFast.from_pretrained("gpt2")
+
     # ----------------------------
-    # Load and Tokenize Instruction Dataset
+    # Load and Tokenize Chat Dataset
     # ----------------------------
 
-    print(f"Loading dataset {DATASET_ID}...")
-    dataset = load_dataset(DATASET_ID, split="train")
-    dataset = dataset.train_test_split(test_size=EVAL_FRACTION, seed=SEED)
+    print(f"Loading dataset {DATASET_ID} ({DATASET_CONFIG})...")
+    dataset = load_dataset(DATASET_ID, DATASET_CONFIG)
+    train_raw = dataset["train"]
+    eval_raw = dataset["test"]
 
-    tokenized = dataset.map(
-        tokenize_example,
-        fn_kwargs={"tokenizer": tokenizer, "max_length": max_length},
-        remove_columns=dataset["train"].column_names,
-        num_proc=DATASET_NUM_PROC,
-        desc="Tokenizing",
-    )
-    tokenized = tokenized.filter(has_response_tokens, num_proc=DATASET_NUM_PROC, desc="Filtering")
-    print(f"Train examples: {len(tokenized['train']):,} | Eval examples: {len(tokenized['test']):,}")
+    if EXCLUDE_SOURCES:
+        excluded = set(EXCLUDE_SOURCES)
+        train_raw = train_raw.filter(lambda s: s not in excluded, input_columns="source", num_proc=DATASET_NUM_PROC)
+        eval_raw = eval_raw.filter(lambda s: s not in excluded, input_columns="source", num_proc=DATASET_NUM_PROC)
+
+    eval_raw = eval_raw.shuffle(seed=SEED).select(range(min(EVAL_MAX_EXAMPLES, len(eval_raw))))
+
+    tokenize_kwargs = {"tokenizer": fast_tokenizer, "max_length": max_length}
+    train_ds = train_raw.map(
+        tokenize_conversations, batched=True, fn_kwargs=tokenize_kwargs,
+        remove_columns=train_raw.column_names, num_proc=DATASET_NUM_PROC, desc="Tokenizing train",
+    ).filter(has_response_tokens, num_proc=DATASET_NUM_PROC, desc="Filtering train")
+    eval_ds = eval_raw.map(
+        tokenize_conversations, batched=True, fn_kwargs=tokenize_kwargs,
+        remove_columns=eval_raw.column_names, desc="Tokenizing eval",
+    ).filter(has_response_tokens, desc="Filtering eval")
+    print(f"Train conversations: {len(train_ds):,} | Eval conversations: {len(eval_ds):,}")
 
     # ----------------------------
     # Training Arguments
@@ -239,6 +277,9 @@ def main():
         prediction_loss_only=True,
         save_steps=SAVE_STEPS,
         save_total_limit=SAVE_TOTAL_LIMIT,
+        load_best_model_at_end=True,
+        metric_for_best_model="eval_loss",
+        greater_is_better=False,
         dataloader_num_workers=DATALOADER_WORKERS,
         remove_unused_columns=False,
         train_sampling_strategy="group_by_length",
@@ -255,9 +296,9 @@ def main():
     trainer = Trainer(
         model=model,
         args=training_args,
-        train_dataset=tokenized["train"],
-        eval_dataset=tokenized["test"],
-        data_collator=InstructCollator(tokenizer.eos_token_id),
+        train_dataset=train_ds,
+        eval_dataset=eval_ds,
+        data_collator=InstructCollator(model.tokenizer.eos_token_id),
         callbacks=[SampleGenerationCallback()],
     )
 
@@ -265,18 +306,19 @@ def main():
     trainer.train()
 
     # ----------------------------
-    # Save (config.json + model.safetensors, same layout as the base repo)
+    # Save the best model (config.json + model.safetensors, same layout as the base repo)
     # ----------------------------
 
     if trainer.is_world_process_zero():
-        print(f"Saving final model to {OUTPUT_DIR}/final...")
+        print(f"Best checkpoint: {trainer.state.best_model_checkpoint} (eval_loss={trainer.state.best_metric})")
+        print(f"Saving best model to {OUTPUT_DIR}/final...")
         model.save_pretrained(f"{OUTPUT_DIR}/final", safe_serialization=True)
-        tokenizer.save_pretrained(f"{OUTPUT_DIR}/final")
+        model.tokenizer.save_pretrained(f"{OUTPUT_DIR}/final")
 
         if PUSH_TO_HUB:
             print(f"Pushing to {HUB_REPO_ID}...")
             model.push_to_hub(HUB_REPO_ID, safe_serialization=True)
-            tokenizer.push_to_hub(HUB_REPO_ID)
+            model.tokenizer.push_to_hub(HUB_REPO_ID)
 
     print("Fine-tuning complete.")
 
